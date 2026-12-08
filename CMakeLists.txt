@@ -10,6 +10,7 @@ set(dependencies
   rclcpp
   rclcpp_components
   cv_bridge
+  diagnostic_updater
   pcl_ros
   pcl_conversions
   geometry_msgs

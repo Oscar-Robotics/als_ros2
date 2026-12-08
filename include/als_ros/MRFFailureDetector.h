@@ -21,6 +21,7 @@
 #define __MRF_FAILURE_DETECTOR_H__
 
 #include "rclcpp/rclcpp.hpp"
+#include <diagnostic_updater/diagnostic_updater.hpp>
 #include <cmath>
 #include <iostream>
 #include <vector>
@@ -86,12 +87,14 @@ class MRFFD : public rclcpp::Node
     std::vector<std::vector<double>> measurementClassProbabilities_;
     double failureProbability_;
     bool inFailure_;
+    bool localizationFailure_;
     double failureProbabilityTreshold_;
     double failureDurationThreshold_;
     double occlusionScoreThreshold_;
     double relocFailureDurationThreshold_;
     double relocOcclusionScoreThreshold_;
     rclcpp::Time failureTimestamp_;
+    std::unique_ptr<diagnostic_updater::Updater> diagnosticUpdater_;
 
   public:
     MRFFD()
@@ -105,7 +108,7 @@ class MRFFD : public rclcpp::Node
           maxLPBComputationNum_(1000), samplingNum_(1000), misalignmentRatioThreshold_(0.1),
           unknownRatioThreshold_(0.7), transitionProbMat_({0.8, 0.0, 0.2, 0.0, 0.8, 0.2, 0.333333, 0.333333, 0.333333}),
           canUpdateResidualErrors_(true), gotResidualErrors_(false), failureDetectionHz_(10.0), occlusionScore_(0.0),
-          inFailure_(false), failureProbabilityTreshold_(0.5), failureDurationThreshold_(5.0),
+          inFailure_(false), localizationFailure_(false), failureProbabilityTreshold_(0.5), failureDurationThreshold_(5.0),
           occlusionScoreThreshold_(0.2), relocFailureDurationThreshold_(0.0), relocOcclusionScoreThreshold_(0.1)
     {
         // input and output message names
@@ -230,6 +233,33 @@ class MRFFD : public rclcpp::Node
             }
             loopRate.sleep();
         }
+
+        constexpr double DEFAULT_DIAGNOSTICS_PERIOD_S = 0.5;
+        this->declare_parameter("diagnostics_period", DEFAULT_DIAGNOSTICS_PERIOD_S);
+        double diagnosticsPeriod = this->get_parameter("diagnostics_period").as_double();
+        if (diagnosticsPeriod <= 0.0)
+        {
+            RCLCPP_WARN(get_logger(), "Invalid diagnostics_period (%.3f), falling back to %.1f s.", diagnosticsPeriod,
+                        DEFAULT_DIAGNOSTICS_PERIOD_S);
+            diagnosticsPeriod = DEFAULT_DIAGNOSTICS_PERIOD_S;
+        }
+
+        diagnosticUpdater_ = std::make_unique<diagnostic_updater::Updater>(this);
+        diagnosticUpdater_->setPeriod(diagnosticsPeriod);
+        diagnosticUpdater_->setHardwareID("amcl_mrf");
+        diagnosticUpdater_->add("Localization", [this](diagnostic_updater::DiagnosticStatusWrapper &status) {
+            if (localizationFailure_)
+            {
+                status.summary(diagnostic_msgs::msg::DiagnosticStatus::ERROR, "Localization failure detected");
+            }
+            else
+            {
+                status.summary(diagnostic_msgs::msg::DiagnosticStatus::OK, "OK");
+            }
+            status.add("failure_probability", failureProbability_);
+            status.add("occlusion_score", occlusionScore_);
+            status.add("relocalization_enabled", relocalizationEnabled_);
+        });
 
         RCLCPP_INFO(get_logger(), "MRF failure detector is ready to perform.");
     }
@@ -375,7 +405,13 @@ class MRFFD : public rclcpp::Node
         {
             failure.data = true;
         }
+        const bool prevLocalizationFailure = localizationFailure_;
+        localizationFailure_ = failure.data;
         failureProbPub_->publish(failure);
+        if (diagnosticUpdater_ && localizationFailure_ != prevLocalizationFailure)
+        {
+            diagnosticUpdater_->force_update();
+        }
 
         if (publishClassifiedScans_)
         {
